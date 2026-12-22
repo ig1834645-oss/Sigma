@@ -1,0 +1,135 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project
+        run: |
+          mkdir -p src/main/java/com/jarvis/proto
+          cat > settings.gradle <<'E'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'jarvis'
+          E
+          cat > build.gradle <<'E'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.jarvis.proto'
+            compileSdk 35
+            defaultConfig { minSdk 26; targetSdk 33; versionCode 1; versionName '0.1' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+          }
+          E
+          cat > src/main/AndroidManifest.xml <<'E'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+           <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+           <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+           <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
+           <application android:label="JARVIS" android:theme="@android:style/Theme.DeviceDefault">
+            <activity android:name=".Main" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+            <service android:name=".Main$Bubble"/>
+           </application>
+          </manifest>
+          E
+          cat > src/main/java/com/jarvis/proto/Main.java <<'E'
+          package com.jarvis.proto;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.view.*;
+          import android.widget.*;
+
+          public class Main extends Activity {
+            Button b;
+            protected void onCreate(Bundle s) {
+              super.onCreate(s);
+              setContentView(b = new Button(this));
+              b.setOnClickListener(v -> {
+                if (!Settings.canDrawOverlays(this)) { startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))); return; }
+                Intent i = new Intent(this, Bubble.class);
+                if (Bubble.on) stopService(i); else startForegroundService(i);
+                Bubble.on = !Bubble.on;
+                label();
+              });
+            }
+            protected void onResume() { super.onResume(); label(); }
+            void label() {
+              b.setText(!Settings.canDrawOverlays(this) ? "Allow display over other apps (needed for the floating square)" : Bubble.on ? "JARVIS is on. Tap to turn off" : "JARVIS is off. Tap to turn on");
+            }
+
+            public static class Bubble extends Service {
+              static boolean on;
+              WindowManager wm; View square, panel;
+              public IBinder onBind(Intent i) { return null; }
+              GradientDrawable box() { GradientDrawable g = new GradientDrawable(); g.setColor(0xF20B1020); g.setCornerRadius(36); g.setStroke(3, 0xFF22D3EE); return g; }
+              WindowManager.LayoutParams params(int w, int h, int flags) {
+                WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, -3);
+                p.gravity = Gravity.TOP | Gravity.LEFT; return p;
+              }
+              public void onCreate() {
+                on = true;
+                getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("j", "JARVIS", NotificationManager.IMPORTANCE_LOW));
+                startForeground(1, new Notification.Builder(this, "j").setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("JARVIS is on").build());
+                wm = getSystemService(WindowManager.class);
+                TextView t = new TextView(this);
+                t.setText("J"); t.setTextSize(26); t.setGravity(Gravity.CENTER); t.setTextColor(0xFF22D3EE); t.setBackground(box());
+                SharedPreferences s = getSharedPreferences("s", 0);
+                WindowManager.LayoutParams p = params(150, 150, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+                p.x = s.getInt("x", 0); p.y = s.getInt("y", 300);
+                t.setOnTouchListener(new View.OnTouchListener() {
+                  float x, y; int px, py; boolean moved;
+                  public boolean onTouch(View v, MotionEvent e) {
+                    float mx = e.getRawX() - x, my = e.getRawY() - y;
+                    if (e.getAction() == MotionEvent.ACTION_DOWN) { x = e.getRawX(); y = e.getRawY(); px = p.x; py = p.y; moved = false; }
+                    else if (e.getAction() == MotionEvent.ACTION_MOVE && (moved || Math.abs(mx) + Math.abs(my) > 20)) { moved = true; p.x = px + (int) mx; p.y = py + (int) my; wm.updateViewLayout(v, p); }
+                    else if (e.getAction() == MotionEvent.ACTION_UP) { if (moved) s.edit().putInt("x", p.x).putInt("y", p.y).apply(); else toggle(); }
+                    return true;
+                  }
+                });
+                wm.addView(square = t, p);
+              }
+              void button(LinearLayout l, String text, View.OnClickListener c) { Button b = new Button(this); b.setText(text); b.setOnClickListener(c); l.addView(b); }
+              void toggle() {
+                if (panel != null) { wm.removeView(panel); panel = null; return; }
+                LinearLayout l = new LinearLayout(this);
+                l.setOrientation(LinearLayout.VERTICAL); l.setPadding(32, 32, 32, 32); l.setBackground(box());
+                TextView out = new TextView(this); out.setTextColor(-1); out.setText("JARVIS prototype. Try: open settings");
+                EditText in = new EditText(this); in.setTextColor(-1); in.setHintTextColor(0xFF8899AA); in.setHint("Type a command"); in.setSingleLine();
+                l.addView(out); l.addView(in);
+                button(l, "Run", v -> out.setText(run(in.getText().toString())));
+                button(l, "Close", v -> toggle());
+                button(l, "Turn off", v -> stopSelf());
+                wm.addView(panel = l, params(-1, -2, WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL));
+              }
+              String run(String command) {
+                String c = command.toLowerCase().trim().replaceFirst("^jarvis[, ]*", "");
+                if (!c.matches("(open|buka) +.+")) return "I can only open apps for now. Try: open settings";
+                String q = c.replaceFirst("(open|buka) +", "");
+                PackageManager pm = getPackageManager();
+                String pkg = null;
+                for (ResolveInfo r : pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)) {
+                  String name = r.loadLabel(pm).toString().toLowerCase();
+                  if (name.equals(q)) { pkg = r.activityInfo.packageName; break; }
+                  if (pkg == null && name.contains(q)) pkg = r.activityInfo.packageName;
+                }
+                Intent i = pkg != null ? pm.getLaunchIntentForPackage(pkg) : q.matches("gallery|galeri") ? Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY) : null;
+                if (i == null) return "No app found named " + q;
+                try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return "Asked Android to open " + q; }
+                catch (Exception e) { return "Couldn't open " + q + ": " + e.getMessage(); }
+              }
+              public void onDestroy() { on = false; if (panel != null) wm.removeView(panel); if (square != null) wm.removeView(square); }
+            }
+          }
+          E
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: jarvis-apk, path: build/outputs/apk/debug/*.apk }
